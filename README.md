@@ -6,59 +6,68 @@ Software Engineer · Tech Lead & System Architect [@T4 Labs](https://github.com/
 
 Full-stack, Backend & ML Systems, Inference Engine, Local LLM · **Architecture scope**
 
-> I'm building **MIP (Model Integrated Protocol) + Sandbox**: software that sits *inside* the inference engine, does the math and runs the experiments while an LLM is still reasoning, so the model only has to think. **No training, no weight changes, no second model.**
-> On a 4B model it turns **157 → 204** right answers out of 232 on a fresh frozen set, gets **156 / 160** arithmetic answers right instead of 118 with **95 % fewer tokens**, and has put **0 wrong values** in **80,000+** checked insertions.
+> I'm building **MIP (Model Integrated Protocol)**: a decoding-time protocol and software hub that sits *inside* the inference engine — computing exact math, ending loops, running sandboxed code, guarding tool calls, and steering retrieved facts in the model's own voice while an LLM is still thinking. **No training, no weight changes, no second model.**
+> On a 4B model (Qwen3.5-4B NVFP4), the best config `stack` scores **118 / 120** by rule (**120 / 120** by API reader) vs **108 / 109** plain on 60 unseen questions (**+11 / −0**, p = 0.0005), **MIP-Sandbox** confirms **80 / 80** vs **54 / 80** on held-out Python program-output tasks (p = 1.5e-8), and software has put **0 wrong values** in **80,000+** checked insertions.
 
-### Current research: MIP + Sandbox ([mip-research](https://github.com/xenodeve/mip-research))
+### Current research: MIP — Model Integrated Protocol ([mip-research](https://github.com/xenodeve/mip-research))
 
-**The idea.** A language model is a good reasoner and a bad calculator. When it multiplies two 5-digit numbers in its head it burns hundreds of tokens and still slips a digit, and a small model can get stuck repeating itself until the context runs out. MIP splits the work: **software takes every calculation it can, and the model only analyses the question and forms hypotheses.** The name echoes MCP on purpose, because the two put software beside a model from opposite sides:
+**The idea.** Most LLM research treats the model as a monolith, waiting for a new training idea to fix every weakness. MIP turns that research bottleneck into an engineering problem by treating the LLM as one component on a central bus: **the LLM reasons; software computes and handles the rest.** The name echoes MCP on purpose, because the two put software beside a model from opposite sides:
 
 | | MCP (Model Context Protocol) | MIP (Model Integrated Protocol) |
 |---|---|---|
 | Where the software sits | outside the engine, behind a tool server | inside the inference engine, beside the decode loop |
-| Who starts it | the model, by writing a tool call | the engine; the model calls nothing |
-| How a result arrives | a tool result after a round trip, then the model goes on | written straight into the token stream while the model writes |
+| Who starts it | the model, by writing a tool call | the engine, handing MIP every token as it is decoded; the model calls nothing |
+| How a result arrives | a tool result after a round trip, then the model goes on | steered straight into the token stream in the model's own voice, mid-thought |
 
-**How it works.** The engine hands MIP each token as it is written. MIP reads what the model is doing, the connected software acts, and the result goes back into the stream mid-thought:
+**How it works.** The engine exposes one token channel (tokens and optional logits in; force, ban, bias, or close out). MIP's core collects the state, arbitrates through a trust gate, and routes to modular software components (**MIP Hub**):
 
 ```mermaid
 flowchart LR
-    R["Model reasoning<br/>(token stream)"] --> C["Collect<br/>= reader · question reader<br/>repeat check · probes"]
-    C --> M["MIP MathBackend<br/>exact value, no floating point"]
-    C --> S["MIP Sandbox<br/>runs the model's program"]
-    C --> L["MIP Antiloop<br/>ends a loop"]
-    M -->|"value after ="| R
-    S -->|"printed output"| R
-    L -->|"close of thinking / answer"| R
+    R["Model reasoning<br/>(token stream)"] --> C["Token Channel & Arbiter<br/>collect · trust gate · voice rule"]
+    C --> M["MIP-Math<br/>387 exact ops"]
+    C --> L["MIP-Antiloop<br/>loop closers & rewind"]
+    C --> S["MIP-Sandbox<br/>AppContainer Python box"]
+    C --> K["MIP-Search + DKS<br/>hesitation · 251M-atom store"]
+    C --> T["MIP-Tools / MCP<br/>livelock guard · call steering"]
+    C --> G["MIP-Syntax<br/>dynamic grammar ban"]
+    M -->|"steered value"| R
+    L -->|"close / rewind"| R
+    S -->|"output / false-value ban"| R
+    K -->|"steered fact"| R
+    T -->|"guarded call / result"| R
+    G -->|"ban invalid tokens"| R
 ```
 
-- **Inline exact math:** the moment the model writes `=`, MIP reads the expression, computes it exactly (387 operations, rational arithmetic) and writes the value in. It writes only what is true under every reading of the `=`; if anything is unsure, it writes nothing and the model goes on.
-- **Sandbox in the reasoning:** the model writes a short program as part of its thinking (or the engine opens the block for it), MIP runs it in an isolation box and puts the printed output back, so a hypothesis can be tested, fail and be revised mid-thought, with no tool call and no turn round trip.
-- **Antiloop:** small models fall into loops that never finish. MIP sees the repeat and closes the thinking or the answer, so the model writes an answer instead of running to the end of the context.
-- **Engine-agnostic by design:** the goal is one module that any engine plugs in (llama.cpp, vLLM, [Strata-xeno](https://github.com/xenodeve/Strata-xeno)). Because it works on the token stream, the same module serves every model with no retraining.
+- **MIP-Math & MIP-Antiloop (confirmed best config `stack`):** computes exact rational arithmetic (387 ops) at `=` and steers values in the thinking only; ends runaway loops and rewinds repeated answers without touching right ones.
+- **MIP-Sandbox (Python mini-sandbox):** runs deterministic programs in a Windows AppContainer `--box` (verified twice across hash seeds), answering fixed program-output computations directly or banning proven-false values after `</think>` (`--code-ban`).
+- **MIP-Tools / MCP Adapter & MIP-Syntax:** guards against repeated tool-call livelocks (`TL-gap`), steers tool slots/results, and applies dynamic grammar constraints (`llguidance`, 0.035 ms/step median) that ban only unparseable structure.
+- **MIP-Search + DKS (Dynamic Knowledge System):** detects decoding-time hesitation from token probabilities (`SE1`), steps back before a guessed entity, and steers an extractive fact sentence from an offline SSD store (`DK1`: 251.5M Wikipedia atoms) into `<think>` in the model's own voice.
+- **Engine-agnostic by design:** one token-channel protocol targeting llama.cpp, vLLM and [Strata-xeno](https://github.com/xenodeve/Strata-xeno), with no fine-tuning and no hidden-state access.
 
 **What it buys, measured against the same model without MIP:**
 
 | Test | Without MIP | With MIP |
 |---|---|---|
-| **Fresh frozen set**, Qwen3.5-4B (NVFP4), 232 paired answers (DeepMind + MATH-500 L5), thinking on, full 262K context | 157 right | **204 right** (+47, sign test p = 2e-10; API reader 208) |
-| **Arithmetic**, Qwen3.5-4B, DeepMind 160 | 118 / 160 · 261,731 tokens | **156 / 160 · 12,062 tokens (−95 %)** · 85 % faster |
-| **Loop-prone questions**, Qwen3.5-4B, A100 | 24 / 48 right · 21 with no answer | **37 / 48 right · 1 with no answer** |
-| **Sandbox**, Qwen3.8-Flash-Next (125B MoE), 49 GSM8K + MATH questions × 2 | 73 right · 247,162 tokens | **77 right · 125,608 tokens (−49 %)** |
-| **LiveCodeBench hard**, Qwen3.8-Flash-Next, 20 paired | 17 right · 684K tokens | **18 right · 272K tokens (−60 %)** |
-| **5-digit multiplication** inside Strata's decode loop, Qwen3.8-Flash-Next | 491 tokens · 6.25 s | **137 tokens (−72 %) · 2.80 s (−56 %)** |
-| **GSM-Hard 200**, Qwen3.8-Flash-Next | 731 tokens per answer | **571 (−22 %)**, same accuracy (177 vs 178) |
-| **Hard reasoning** (GPQA, SuperGPQA, long MATH), tool route on an A100 | 1.00x tokens | **0.71x–0.81x**, within 1 answer per set |
+| **Fresh unseen set (`fresh-1127`)**, Qwen3.5-4B (NVFP4 W4A8 · llama.cpp+MIP), 60 q × 2 = 120 pairs | 108 / 109 right (rule / reader) | **118 / 120 right** (**+11 / −0** reader, p = 0.0005) |
+| **Final half (MATH-500 L3–4 + DeepMind)**, Qwen3.5-4B (NVFP4 W4A8 · llama.cpp+MIP), 60 q × 2 = 120 pairs | 91 / 97 right (rule / reader) | **111 / 117 right** (**+20 / −0** reader, p < 0.0001) |
+| **Frozen set (`frozen9`)**, Qwen3.5-4B (NVFP4 · llama.cpp), 240 paired answers (DeepMind + MATH-500 L5) | 161 right | **215 right** (+54; API reader **216**, p = 9e-13) |
+| **MIP-Sandbox (`PY4 (c)` `--code-answer`)**, Qwen3.5-4B (NVFP4 W4A8 · llama.cpp+MIP), held-out `py2gen` final half (40 q × 2) | 54 / 80 right | **80 / 80 right** (+26 / −0, p = 1.5e-8; arm half 320 / 320 vs 226 / 320 at **320 vs 2.67M tokens**, written by software) |
+| **MIP-Tools (`TL-gap` livelock guard)**, Qwen3.5-4B (NVFP4 W4A8 · llama.cpp+MIP), final-half misses (18 q × 8 = 144 pairs) | 79 / 144 right · 55 stuck | **104 / 144 right · 0 stuck** (reader 20 vs 1 on samples 2–7, p = 1.0e-5) |
+| **MIP-Search (`SE2` antiloop + `SE3 (a)` steered fact)**, Qwen3.5-4B (NVFP4 W4A8 · llama.cpp+MIP), PopQA + SimpleQA | 412 / 480 stuck · 36 right (`F`); oracle fork 1–2 right | **`SE2` 0 / 480 stuck · 69 right**; **`SE3 (a)` held-out check (oracle facts, 74 pairs): 17 vs 1** rule (p = 7.2e-5), **14 vs 2** reader (p = 0.0021) |
+| **Arithmetic**, Qwen3.5-4B (bf16 GGUF · llama.cpp), DeepMind 160 | 120 / 160 · 261,731 tokens | **157 / 160 · 12,062 tokens (−95 %)** · 85 % faster |
+| **Loop-prone questions**, Qwen3.5-4B (bf16 · vLLM · A100), 48 runs | 24 / 48 right · 21 with no answer | **37 / 48 right · 1 with no answer** (MATH L5 right median −40 % tokens) |
+| **Native decode-loop execution**, Qwen3.8-Flash-Next (IQ2_XS · Strata-xeno) | 491 tok · 6.25 s (5-digit ×); 684K tok (LCB hard 20) | **137 tok (−72 %) · 2.80 s (−56 %)**; LCB **18 vs 17 at −60 % tokens**; hard reasoning tool route **0.71x–0.81x tokens** |
 
-| Safety check | Result |
+| Safety & engineering check | Result |
 |---|---|
-| Every value MIP wrote, re-checked exactly | **0 wrong** in 41,176 frozen + 39,046 live insertions |
-| Held-out H3: 1,526 traces from Qwen3-235B, Gemini and DeepSeek-R1, rules frozen before it was read | **94.4 %** of the arithmetic caught |
-| Loop closers replayed on stored right answers | **0 of 1,078** right answers touched |
+| Every value MIP wrote, re-checked exactly | **0 wrong** in **41,176** frozen + **39,046** live insertions; MathBackend **0 disagreements** in 31,064 cases |
+| Held-out H3: 1,526 traces from 4 other model families (rules frozen before reading) | **94.4 %** of arithmetic caught |
+| Non-intrusive guardrails on right answers | Replay **0 of 1,078** touched (`cover-cap`); `TL-gap` safety **0 right → wrong in 400 arm answers** (320 / 320 vs 316 / 320); `PY4e` `--code-ban` safety **22 / 22 vs 22 / 22** |
+| Verification & integration gate | **2,451 unit tests** + **76 integration flag sets** passing · MIT licensed |
 
-<sub>Every result names its model, build and machine, is paired against a control from the same round, and is scored by a rule and a second API reader with every disagreement read by hand. Built on the RTX 5060 Ti + RTX 4070 SUPER, tested on an NVIDIA A100. Still research: the methods change from round to round, and the next step is a frozen round on the A100.</sub>
+<sub>Every result names its model, build and machine, is paired against a control from the same setup, uses a hash split fixed before reading, and is scored by both a rule and an API reader with disagreements read by hand. Built on RTX 5060 Ti + RTX 4070 SUPER, tested on NVIDIA A100 / L4.</sub>
 
-Catalog of every mechanism and benchmark: [mip-research](https://github.com/xenodeve/mip-research) · [docs/INDEX](https://github.com/xenodeve/mip-research/blob/main/docs/INDEX.md) · tracker [#19](https://github.com/xenodeve/mip-research/issues/19)
+Catalog of every mechanism, plan and benchmark: [mip-research](https://github.com/xenodeve/mip-research) · [docs/INDEX](https://github.com/xenodeve/mip-research/blob/main/docs/INDEX.md) · [modules master plan](https://github.com/xenodeve/mip-research/blob/main/docs/plans/2026-12-02-modules-master-plan.md)
 
 ### MangaDock: AI manga translation platform
 
@@ -92,7 +101,7 @@ Catalog of every mechanism and benchmark: [mip-research](https://github.com/xeno
 * 🎓  B.Sc. Mathematics with Computer Science, KMUTNB (Year 4)
 * 🖥️  See my portfolio at [My Profile Website](https://sites.google.com/email.kmutnb.ac.th/xeno/work)
 * ✉️  You can contact me at [xenodev2004@gmail.com](mailto:xenodev2004@gmail.com)
-* 🚀  I'm currently building [Strata-xeno](https://github.com/xenodeve/Strata-xeno) and [MangaDock](https://github.com/Slow-Inc/MangaDock) (my Senior Project)
+* 🚀  I'm currently building [mip-research](https://github.com/xenodeve/mip-research), [Strata-xeno](https://github.com/xenodeve/Strata-xeno) and [MangaDock](https://github.com/Slow-Inc/MangaDock) (my Senior Project)
 * 🧠  I'm learning UX/UI
 
 <a href="https://www.github.com/xenodeve" target="_blank" rel="noreferrer"><img
